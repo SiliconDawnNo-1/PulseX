@@ -1,0 +1,99 @@
+# ============================================================================
+# PulseX 本地开发基础设施栈（OrbStack / Apple Silicon）
+# 唯一启动真源：docker compose up -d
+# 设计依据：docs/pulsex-project-design.md §8.4 数据与存储分工 / §8.8 V1 技术选型冻结表
+#
+# 本机治理约定（与 Data_Bot/CambriX 栈一致，改动前先读）：
+#   - 宿主 5432/3306 被本机原生 PostgreSQL 16.1 / MySQL 8.4.11 占用 → 改映射避让
+#   - 宿主 15432/6379 预留给 CambriX 栈（Data_Bot）→ 本栈使用 15433/16379
+#   - 镜像一律精确补丁版本，且优先复用 OrbStack 本机已缓存镜像
+#   - 所有端口只绑 127.0.0.1；数据卷按主版本命名；日志限制大小
+#   - MySQL 不在 PulseX 选型内（OLTP 统一为 PostgreSQL），已移除
+# ============================================================================
+name: pulsex
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-restart: &default-restart
+  restart: unless-stopped
+
+services:
+  # PostgreSQL OLTP（业务库 pulsex + LangGraph checkpointer 库 pulsex_checkpoints）
+  postgres:
+    <<: *default-restart
+    # 版本基线：PostgreSQL 18.7 + pgvector 0.8.7（原生 arm64，本机已缓存）
+    image: pgvector/pgvector:0.8.7-pg18
+    container_name: pulsex-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pulsex}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: ${POSTGRES_DB:-pulsex}
+      PGDATA: /var/lib/postgresql/data/pgdata
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15433}:5432"
+    volumes:
+      - pulsex-pg-data-v18:/var/lib/postgresql/data
+      - ./deploy/postgres/00-init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=384MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - max_connections=100
+      - -c
+      - wal_compression=on
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging: *default-logging
+
+  # Redis：缓存 / 限流 / LLM 幂等请求哈希缓存（设计 §8.2、§8.6、§8.7）
+  redis:
+    <<: *default-restart
+    # 版本基线：官方 Redis Open Source 8.12.0（本机已缓存；非 7-alpine 浮动标签）
+    image: redis:8.12.0
+    container_name: pulsex-redis
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+    volumes:
+      - pulsex-redis-data-v8:/data
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "$${REDIS_PASSWORD}" --appendonly yes
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping 2>/dev/null | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+volumes:
+  pulsex-pg-data-v18:
+  pulsex-redis-data-v8:
